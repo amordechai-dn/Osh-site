@@ -1,5 +1,5 @@
-import {categoryGroup} from './defaults.js?v=1.8.5';
-export const VERSION='1.8.5';
+import {categoryGroup,normalizeName} from './defaults.js?v=1.9.0';
+export const VERSION='1.9.0';
 export const uid=()=>crypto.randomUUID();
 export const today=()=>{const d=new Date();return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`};
 export const monthNow=()=>today().slice(0,7);
@@ -118,7 +118,31 @@ export function spendingGroups(db,month){
  }
  return amounts;
 }
-export function totals(db,month){let income=0,expenses=0,savings=0,pending=0,estimated=0;for(const t of transactions(db,month)){const n=ils(t);if(n===null){pending++;continue}if(t.estimated)estimated++;if(t.type==='income')income+=n;if(t.type==='expenses')expenses+=t.refundOf?-n:n;if(t.type==='savings')savings+=n}const plans=list(db,'planned').filter(x=>x.month===month),m=list(db,'month').find(x=>x.month===month);let commitments=plans.filter(x=>x.status==='pending'&&x.type!=='income').reduce((s,x)=>s+x.amount,0);return {income,expenses,savings,pending,estimated,remain:income-expenses-savings,available:income-expenses-savings-commitments,commitments,plannedIncome:plans.filter(x=>x.status!=='skipped'&&x.type==='income').reduce((s,x)=>s+x.amount,0),plannedSavings:plans.filter(x=>x.status!=='skipped'&&x.type==='savings').reduce((s,x)=>s+x.amount,0),plannedExpenses:monthlyExpenseBudget(db,month),expenseRemaining:monthlyExpenseBudget(db,month)-expenses,plannedSpecificExpenses:plans.filter(p=>p.type==='expenses'&&p.status!=='skipped').reduce((sum,p)=>sum+p.amount,0)}}
+// Explicit links take priority; an unlinked purchase matches only one place plan.
+export function purchasePlan(db,t){
+ if(t.type!=='expenses')return null;
+ if(t.refundOf){const original=db.entities[t.refundOf];if(!original)return null;t={...original,date:t.date,planned:original.date?.slice(0,7)===t.date?.slice(0,7)?original.planned:undefined,refundOf:null};}
+ const plans=list(db,'planned').filter(p=>p.type==='expenses'&&p.month===t.date?.slice(0,7));
+ if(t.planned)return plans.find(p=>p.id===t.planned)||null;
+ const name=normalizeName(t.place||t.name||'');
+ const matches=plans.filter(p=>p.status!=='skipped'&&name&&normalizeName(p.place||p.name||'')===name);
+ return matches.length===1?matches[0]:null;
+}
+export function expenseProgress(db,p){
+ let spent=0,pending=0,count=0;
+ for(const t of transactions(db,p.month).filter(t=>t.type==='expenses')){
+  if(purchasePlan(db,t)?.id!==p.id)continue;
+  const amount=ils(t);if(amount===null){pending++;continue}
+  spent+=amount*(t.refundOf?-1:1);if(!t.refundOf)count++;
+ }
+ return {spent,pending,count,remaining:Math.max(0,p.amount-spent),over:Math.max(0,spent-p.amount)};
+}
+export function addPurchase(db,id,values){
+ const p=db.entities[id];
+ if(!p||p.deleted||p.type!=='expenses'||p.status==='skipped'||values.date?.slice(0,7)!==p.month)throw Error('יש לשייך את הקנייה לתכנון פעיל באותו חודש');
+ return put(db,{...values,id:values.id||uid(),kind:'transaction',type:'expenses',planned:p.id});
+}
+export function totals(db,month){let income=0,expenses=0,savings=0,pending=0,estimated=0;for(const t of transactions(db,month)){const n=ils(t);if(n===null){pending++;continue}if(t.estimated)estimated++;if(t.type==='income')income+=n;if(t.type==='expenses')expenses+=t.refundOf?-n:n;if(t.type==='savings')savings+=n}const plans=list(db,'planned').filter(x=>x.month===month),m=list(db,'month').find(x=>x.month===month);let commitments=plans.filter(x=>x.status!=='skipped'&&x.type!=='income').reduce((s,x)=>s+(x.type==='expenses'?expenseProgress(db,x).remaining:x.status==='pending'?x.amount:0),0);return {income,expenses,savings,pending,estimated,remain:income-expenses-savings,available:income-expenses-savings-commitments,commitments,plannedIncome:plans.filter(x=>x.status!=='skipped'&&x.type==='income').reduce((s,x)=>s+x.amount,0),plannedSavings:plans.filter(x=>x.status!=='skipped'&&x.type==='savings').reduce((s,x)=>s+x.amount,0),plannedExpenses:monthlyExpenseBudget(db,month),expenseRemaining:monthlyExpenseBudget(db,month)-expenses,plannedSpecificExpenses:plans.filter(p=>p.type==='expenses'&&p.status!=='skipped').reduce((sum,p)=>sum+p.amount,0)}}
 export function spent(db,month,category){return transactions(db,month).filter(t=>t.type==='expenses'&&t.category===category).reduce((s,t)=>s+(ils(t)||0)*(t.refundOf?-1:1),0)}
 export function confirmationDate(p){return p.type==='expenses'?dateFor(p.month,Number(today().slice(-2))):dateFor(p.month,p.day)}
 export function confirm(db,id,changes={}){const p=db.entities[id];if(!p||p.deleted||p.status!=='pending')throw Error('הפריט כבר אושר או דולג');const t=put(db,{kind:'transaction',type:p.type,name:p.name,category:p.category,place:p.place,amount:p.amount,currency:'ILS',date:confirmationDate(p),...changes,id:'transaction:'+p.id,planned:p.id});put(db,{...p,status:'paid',transaction:t.id});return t}
